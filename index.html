@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#040203">
+  <title>Glowing Roses</title>
+  <style>
+    * { box-sizing: border-box; }
+    html,body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #040203; }
+    body { display: grid; place-items: center; }
+    canvas { display: block; width: min(100vw, 56.25vh); height: auto; max-height: 100vh; aspect-ratio: 9/16; touch-action: manipulation; outline: none; }
+    @supports (height: 100dvh) {
+      body { height: 100dvh; }
+      canvas { width: min(100vw, 56.25dvh); max-height: 100dvh; }
+    }
+    canvas:focus-visible { outline: 1px solid #d88dc9; outline-offset: -1px; }
+    noscript { color: #dec1db; font: 14px monospace; padding: 2rem; }
+  </style>
+</head>
+<body>
+  <canvas id="roses" width="720" height="1280" tabindex="0" role="img"
+    aria-label="Animierte leuchtende Rosen aus ASCII-Zeichen, mit Rauch und Sternen. Tippen oder Leertaste: Pause. R: Neustart."
+    title="Klick / Leertaste: Pause · R: Neustart"></canvas>
+  <noscript>Bitte aktiviere JavaScript, um die Rosenanimation zu sehen.</noscript>
+<script>
+'use strict';
+// Browser port of glowing_roses.py. All geometry, lighting, smoke, and ASCII
+// characters are generated in real time; no external assets or libraries.
+(() => {
+  const TAU = Math.PI * 2, HALF = 1920 / 1080 / 2;
+  const INTRO = 4, LOOP = 11, FPS = 30;
+  const BG = [4,2,3], LUMA = [.30,.59,.11];
+  const RAMPS = [" .,:;~", ".,:;+*#", ".,:;+*", ".:+*"];
+  const PETAL_PINK=[220,112,205], PETAL_DEEP=[132,72,184], PETAL_RIM=[248,218,246],
+        PETAL_MIDRIB=[218,158,224], PETAL_THROAT=[238,198,232];
+  const STEM_COLOR=[186,228,160], LEAF_COLOR=[160,214,146], LEAF_RIM=[236,255,224];
+  const FIBER_COLORS=[[214,240,180],[255,238,204],[255,214,168],[255,192,212]];
+  const SMOKE_COPPER=[166,82,174], SMOKE_ROSE=[220,132,206], SMOKE_CREST=[244,214,248];
+  const FLOWERS=[
+    [.53,.59,0,[.03,.62,.78],.52,8,[1.6,3.5]],
+    [.29,1.13,.06,[-.50,.42,.75],.49,22,[1,3]]
+  ];
+  const BUD_BASE=[.69,1.31,.03], BUD_AXIS=[.36,.90,.25], FIBER_ROOT=[.60,1.84];
+  const STEMS=[
+    [[[.54,.66],[.56,.98],[.60,1.38],[.61,1.84]],.010],
+    [[[.33,1.17],[.44,1.36],[.56,1.58],[.59,1.84]],.009],
+    [[[.69,1.31],[.68,1.47],[.65,1.64],[.62,1.84]],.008]
+  ];
+  const LEAVES=[
+    [[[.55,.84],[.68,.76],[.82,.71],[.95,.62]],.034,60,-.02],
+    [[[.58,1.34],[.72,1.24],[.85,1.16],[.97,1.03]],.030,-50,.02],
+    [[[.56,1.50],[.43,1.43],[.30,1.37],[.17,1.24]],.030,40,.03],
+    [[[.60,1.64],[.68,1.50],[.78,1.42],[.90,1.36]],.024,-30,.04]
+  ];
+  const TARGETS=[[.53,.64],[.33,1.17],[.69,1.31],[.93,.63],[.96,1.04],[.12,1.30],[.10,.92],[.88,.90],[.42,.82],[.82,1.38],[.58,.75],[.45,1.05],[.25,1.42],[.75,1.02]];
+  const clamp=(v,a=0,b=1)=>Math.min(b,Math.max(a,v));
+  const smooth=(a,b,x)=>{const t=clamp((x-a)/(b-a));return t*t*(3-2*t);};
+  const sq=x=>x*x, radians=x=>x*Math.PI/180;
+  const mix=(a,b,t)=>a.map((v,i)=>v+(b[i]-v)*t);
+  const add=(a,b)=>a.map((v,i)=>v+b[i]), sub=(a,b)=>a.map((v,i)=>v-b[i]), mul=(a,s)=>a.map(v=>v*s);
+  const norm=a=>Math.hypot(...a), unit=a=>mul(a,1/Math.max(1e-9,norm(a)));
+  const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+  const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  const world=(x,y,z=0)=>[x-.5,HALF-y,z];
+  const pivot=world(...FIBER_ROOT);
+  const matVec=(m,v)=>[dot(m[0],v),dot(m[1],v),dot(m[2],v)];
+  const matMul=(a,b)=>a.map(r=>[r[0]*b[0][0]+r[1]*b[1][0]+r[2]*b[2][0],r[0]*b[0][1]+r[1]*b[1][1]+r[2]*b[2][1],r[0]*b[0][2]+r[1]*b[1][2]+r[2]*b[2][2]]);
+  const transpose=m=>m[0].map((_,i)=>m.map(r=>r[i]));
+  function rotation(axis,angle){
+    const [x,y,z]=unit(axis),c=Math.cos(angle),s=Math.sin(angle),k=1-c;
+    return [[c+x*x*k,x*y*k-z*s,x*z*k+y*s],[y*x*k+z*s,c+y*y*k,y*z*k-x*s],[z*x*k-y*s,z*y*k+x*s,c+z*z*k]];
+  }
+  function frame(axis,spin){
+    axis=unit(axis); const side=unit(cross(axis,[0,0,1])),front=cross(side,axis),c=Math.cos(spin),s=Math.sin(spin);
+    return transpose([add(mul(side,c),mul(front,s)),axis,sub(mul(front,c),mul(side,s))]);
+  }
+  function rng(seed){
+    let state=seed>>>0;
+    const random=()=>{state=(state+0x6D2B79F5)>>>0;let t=state;t=Math.imul(t^(t>>>15),t|1);t^=t+Math.imul(t^(t>>>7),t|61);return ((t^(t>>>14))>>>0)/4294967296;};
+    return {random, between:(a,b)=>a+(b-a)*random(),normal:(sd=1)=>Math.sqrt(-2*Math.log(Math.max(1e-9,random())))*Math.cos(TAU*random())*sd};
+  }
+  const rand=rng(11);
+  function noise(x,y,seed){
+    const xi=Math.floor(x),yi=Math.floor(y),fx=smooth(0,1,x-xi),fy=smooth(0,1,y-yi);
+    const corner=(i,j)=>{const h=Math.sin((xi+i)*127.1+(yi+j)*311.7+seed*74.7)*43758.5453;return h-Math.floor(h);};
+    const a=corner(0,0),b=corner(1,0),c=corner(0,1),d=corner(1,1);
+    return a+(b-a)*fx+(c+(d-c)*fx-a-(b-a)*fx)*fy;
+  }
+  function fbm(x,y,oct,seed){
+    let total=0,amp=.5,n=0;
+    for(let k=0;k<oct;k++){total+=amp*noise(x,y,seed+k);n+=amp;x=x*2.03+1.7;y=y*2.03+9.2;amp*=.5;}
+    return total/n;
+  }
+  function path(points,n){
+    return Array.from({length:n},(_,i)=>{
+      const t=i/(n-1),q=1-t;return points[0].map((v,j)=>q*q*q*v+3*q*q*t*points[1][j]+3*q*t*t*points[2][j]+t*t*t*points[3][j]);
+    });
+  }
+  function grad(points,i){
+    return mul(sub(points[Math.min(i+1,points.length-1)],points[Math.max(0,i-1)]),i===0||i===points.length-1?1:.5);
+  }
+  function area(grid,n,m,i,j){
+    const p=(a,b)=>grid[a*m+b];
+    const a=mul(sub(p(Math.min(i+1,n-1),j),p(Math.max(0,i-1),j)),i===0||i===n-1?1:.5);
+    const b=mul(sub(p(i,Math.min(j+1,m-1)),p(i,Math.max(0,j-1))),j===0||j===m-1?1:.5);
+    return norm(cross(a,b));
+  }
+  function petalColor(s,v){
+    const a=Math.abs(v),deep=Math.exp(-sq((a-.45)/.26))*smooth(.12,.45,s)*smooth(1,.65,s);
+    let color=mix(PETAL_PINK,PETAL_DEEP,.75*deep);
+    const mid=Math.exp(-sq(v/.07))*smooth(.95,.30,s),throat=smooth(.30,.04,s),rim=Math.max(smooth(.93,1,a),smooth(.96,1,s));
+    const vein=Math.pow(.5+.5*Math.cos(Math.PI*7*v+2.5*s*Math.sign(v)),12)*smooth(.08,.30,s)*smooth(.98,.70,s);
+    color=mix(color,PETAL_MIDRIB,Math.max(.6*mid,.7*vein)); color=mix(color,PETAL_THROAT,throat);color=mix(color,PETAL_RIM,rim);
+    return mul(color,.58*(.75+.5*smooth(.2,.9,a))+rim+.45*mid+.28*throat+.45*vein);
+  }
+  const canvas=document.getElementById('roses'),ctx=canvas.getContext('2d',{alpha:false});
+  // Fixed portrait composition. A modest render resolution keeps mobile rendering responsive.
+  const small=window.matchMedia('(max-width: 600px)').matches;
+  const W=small?540:720,H=W*16/9,CW=5,CH=7,COLS=Math.floor(W/CW),ROWS=Math.floor(H/CH),N=COLS*ROWS;
+  canvas.width=W;canvas.height=H;
+  const unitX=CW/W,unitY=CH/W,cellArea=unitX*unitY;
+  const detail=clamp(Math.sqrt(3.5e-5/cellArea),.45,1.0)*.86;
+  const offsetCell=(x,y)=>{
+    const col=Math.floor((.5+x)/unitX),row=Math.floor((HALF-y)/unitY);
+    return col>=0&&col<COLS&&row>=0&&row<ROWS?row*COLS+col:-1;
+  };
+  // Packed world-coordinate samples take the place of NumPy arrays.
+  class Points{
+    constructor(a,stride){this.data=new Float32Array(a);this.stride=stride;this.count=this.data.length/stride;}
+  }
+  function newFlower(spec){
+    const [x,y,z,axis,size,spin,times]=spec;
+    const center=world(x,y,z),matrix=frame(axis,radians(spin));
+    const offset=rand.between(0,TAU),nodAxis=[Math.cos(offset),0,Math.sin(offset)];
+    const n=Math.max(32,Math.round(132*detail)),m=Math.max(12,Math.round(40*detail)),all=[];
+    for(let k=0;k<40;k++){
+      const ring=Math.floor(k/8),slot=k%8,ang=TAU*slot/8+ring*.42,ruffle=rand.between(0,TAU);
+      const closed=[],opened=[],colors=[],shimmers=[];
+      for(let i=0;i<n;i++)for(let j=0;j<m;j++){
+        const s=i/(n-1),v=2*j/(m-1)-1,shape=Math.pow(Math.max(Math.sin(Math.PI*s),0),.75);
+        const width=(.075+.018*ring)*(.85+.15*shape);
+        const lift=(.035*v*v-.018*Math.exp(-sq(v/.22))+.05*Math.sin(9*s+ruffle)*v*v)*shape;
+        const across=v*width*shape,angle=ang+.025*Math.sin(5*ang+s),c=Math.cos(angle),sn=Math.sin(angle);
+        const local=b=>{
+          const radial=.012+.039*ring+(.055+.040*ring)*(.62+.38*b)*s;
+          const h=(ring<=1?.13*(1-s)*(1.15-ring*.35)+.025*Math.cos(4*ang+2*s):-.07*b*s*Math.max(ring-1,0)/4+.018*Math.cos(3*ang+2*s))+lift;
+          const a=across*(.75+.25*b);
+          return [size*(radial*c-a*sn),size*h,size*(radial*sn+a*c)];
+        };
+        closed.push(local(0));opened.push(local(1));colors.push(petalColor(s,v));
+        shimmers.push(TAU*4*fbm(s*5+3.1*k,v*2.2+7*k,3,50+k));
+      }
+      for(let i=0;i<n;i++)for(let j=0;j<m;j++){
+        const p=i*m+j,weight=area(opened,n,m,i,j)/cellArea;
+        all.push(...closed[p],...sub(opened[p],closed[p]),...mul(colors[p],weight),i/(n-1),Math.cos(shimmers[p]),Math.sin(shimmers[p]));
+      }
+    }
+    const points=new Points(all,12),sparkles=[];
+    for(let i=0;i<300;i++)if(spec===FLOWERS[0]||rand.random()<.5){
+      sparkles.push({index:Math.floor(rand.random()*points.count)*12,rate:1+Math.floor(rand.random()*3),offset:rand.between(0,TAU),start:rand.between(3,3.7)});
+    }
+    return {center,matrix,offset,nodAxis,times,points,sparkles};
+  }
+  function newBud(){
+    const base=world(...BUD_BASE),matrix=frame(BUD_AXIS,0),offset=rand.between(0,TAU),nodAxis=[Math.cos(offset),0,Math.sin(offset)];
+    const n=Math.round(130*detail),m=Math.round(110*detail),grid=[],colors=[],data=[];
+    for(let i=0;i<n;i++)for(let j=0;j<m;j++){
+      const s=i/(n-1),a=TAU*j/m,twist=a+radians(50)*s;
+      const r=.098*Math.max(Math.pow(Math.max(Math.sin(Math.PI*Math.pow(s,1.6)),0),.7)*(1+.08*Math.cos(5*twist)),.14*(1-s));
+      grid.push(matVec(matrix,[r*Math.cos(a),s*.56,r*Math.sin(a)]));
+      const seam=Math.exp(-(1+Math.cos(3*twist))/.05);
+      let color=mix(PETAL_DEEP,PETAL_PINK,smooth(.25,.85,s));
+      color=mix(color,PETAL_RIM,Math.max(seam,smooth(.88,1,s)));color=mix(color,STEM_COLOR,smooth(.14,.03,s));
+      colors.push(mul(color,.68*(1+1.4*seam+.8*smooth(.86,1,s))));
+    }
+    for(let i=0;i<n;i++)for(let j=0;j<m;j++){
+      const p=i*m+j;data.push(...grid[p],...mul(colors[p],area(grid,n,m,i,j)/cellArea),i/(n-1));
+    }
+    return {base,offset,nodAxis,points:new Points(data,7)};
+  }
+  function newGreenery(){
+    const data=[];
+    const append=(p,color,area,u,start,len)=>data.push(...p,...mul(color,area/cellArea),u,start,len);
+    for(const [pts,r] of STEMS){
+      const n=Math.round(220*detail),m=Math.max(10,Math.round(22*detail)),line=path(pts.map(([x,y])=>world(x,y,-.04)),n);
+      for(let i=0;i<n;i++){
+        const d=grad(line,i),t=unit(d),side=unit(cross(t,Math.abs(t[2])>.9?[1,0,0]:[0,0,1])),up=cross(t,side);
+        for(let j=0;j<m;j++){
+          const a=TAU*j/m,pos=add(line[i],mul(add(mul(side,Math.cos(a)),mul(up,Math.sin(a))),r));
+          append(pos,mul(STEM_COLOR,.45),norm(d)*r*TAU/m,1-i/(n-1),0,1.4);
+        }
+      }
+    }
+    for(const [pts,w,twist,depth] of LEAVES){
+      const n=Math.round(140*detail),m=Math.max(8,Math.round(16*detail)),line=path(pts.map(([x,y])=>world(x,y,depth)),n),grid=[],colors=[];
+      for(let i=0;i<n;i++){
+        const s=i/(n-1),t=unit(grad(line,i)),side0=unit(cross(t,[0,0,1])),normal0=cross(t,side0);
+        const angle=radians(twist)*s,ca=Math.cos(angle),sa=Math.sin(angle);
+        const side=add(mul(side0,ca),mul(normal0,sa)),normal=sub(mul(normal0,ca),mul(side0,sa));
+        const half=w*Math.pow(Math.max(Math.sin(Math.PI*Math.pow(s,.8)),0),.7);
+        for(let j=0;j<m;j++){
+          const v=2*j/(m-1)-1,a=v*half,rim=smooth(.70,1,Math.abs(v)),mid=Math.exp(-sq(v/.12));
+          grid.push(add(line[i],add(mul(side,a),mul(normal,.25*Math.abs(a)))));
+          colors.push(mul(mix(LEAF_COLOR,LEAF_RIM,rim),.60*(1+1.6*rim+.6*mid)));
+        }
+      }
+      for(let i=0;i<n;i++)for(let j=0;j<m;j++)append(grid[i*m+j],colors[i*m+j],area(grid,n,m,i,j),i/(n-1),.9,1);
+    }
+    for(let k=0;k<120;k++){
+      const n=Math.round(260*detail),target=add(TARGETS[k%TARGETS.length],[rand.normal(.035),rand.normal(.035)]);
+      const root=add(FIBER_ROOT,[rand.normal(.018),0]),lift=[rand.normal(.05),-rand.between(.25,.5)],bend=[rand.normal(.10),rand.between(.08,.3)],depth=rand.between(-.06,.06);
+      const line=path([root,add(root,lift),add(target,bend),target].map(([x,y])=>world(x,y,depth)),n);
+      const amp=rand.between(.008,.035),freq=rand.between(1,2.6),offset=rand.between(0,TAU),strength=1.1*Math.pow(rand.between(.15,1),1.6),choice=rand.random();
+      const color=FIBER_COLORS[choice<.35?0:choice<.65?1:choice<.85?2:3],start=rand.between(0,1.2),len=rand.between(.9,1.6);
+      for(let i=0;i<n;i++){
+        const u=i/(n-1),g=grad(line,i),t=unit(g),wave=amp*Math.sin(TAU*freq*u+offset)*Math.sin(Math.PI*u);
+        const pos=add(line[i],mul([-t[1],t[0],0],wave));
+        append(pos,mul(color,strength*smooth(1,.75,u)*smooth(0,.1,u)),norm(g)*.0045,u,start,len);
+      }
+    }
+    return new Points(data,9);
+  }
+  // Constant-time sliding-window box blur; four passes approximate a Gaussian halo.
+  function blur(src,dst,r,horizontal,channels=3){
+    const lines=horizontal?ROWS:COLS, length=horizontal?COLS:ROWS, stride=(horizontal?1:COLS)*channels,inv=1/(2*r+1);
+    for(let l=0;l<lines;l++){
+      const base=(horizontal?l*COLS:l)*channels;
+      for(let c=0;c<channels;c++){
+        let sum=0;
+        for(let k=0;k<=Math.min(r,length-1);k++)sum+=src[base+c+k*stride];
+        for(let i=0;i<length;i++){
+          dst[base+c+i*stride]=sum*inv;
+          if(i-r>=0)sum-=src[base+c+(i-r)*stride];
+          if(i+r+1<length)sum+=src[base+c+(i+r+1)*stride];
+        }
+      }
+    }
+  }
+  const blurTemp=new Float32Array(N*3),blurTemp2=new Float32Array(N*3);
+  function glow(src,dst,r,channels=3){
+    blur(src,blurTemp,r,true,channels);blur(blurTemp,blurTemp2,r,false,channels);
+    blur(blurTemp2,blurTemp,r,true,channels);blur(blurTemp,dst,r,false,channels);
+  }
+  const flowers=FLOWERS.map(newFlower),bud=newBud(),green=newGreenery();
+  function makeAura(){
+    const source=new Float32Array(N),result=new Float32Array(N);
+    for(const f of flowers){
+      const d=f.points.data;
+      for(let p=0;p<d.length;p+=12){
+        const q=add(matVec(f.matrix,[d[p]+d[p+3],d[p+1]+d[p+4],d[p+2]+d[p+5]]),f.center);
+        const i=offsetCell(q[0],q[1]);if(i>=0)source[i]+=d[p+6]+d[p+7]+d[p+8];
+      }
+    }
+    const d=bud.points.data;
+    for(let p=0;p<d.length;p+=7){
+      const i=offsetCell(d[p]+bud.base[0],d[p+1]+bud.base[1]);if(i>=0)source[i]+=d[p+3]+d[p+4]+d[p+5];
+    }
+    glow(source,result,Math.max(2,Math.round(.13/unitX)),1);
+    const sorted=Float32Array.from(result).sort(),max=sorted[Math.floor((N-1)*.995)]||1;
+    return result.map(v=>Math.sqrt(clamp(v/max)));
+  }
+  function newSmoke(){
+    const aura=makeAura(),d=new Float32Array(N*11);
+    for(let i=0;i<N;i++){
+      const x=(i%COLS+.5)*unitX,y=(Math.floor(i/COLS)+.5)*unitY;
+      const w1=fbm(x*1.6,y*1.6,4,21),w2=fbm(x*1.6+5.2,y*1.6+1.3,4,23);
+      const n0=fbm(x*1.8+1.4*w1,y*.7+1.2*w2,5,25),n1=fbm(x*2.4+1.6*w2,y*.55-.8*w1,4,29);
+      const q1=fbm(x*2,y*2,3,31)-.5,q2=fbm(x*2+3.3,y*2,3,37)-.5;
+      const r0=fbm(x*3+2*w2,y*2.4,3,45),r1=fbm(x*3.6,y*3+2*w1,3,47);
+      const density=smooth(.18,.58,fbm(x*1.1+.6*w1,y*.8,4,41)),envelope=1.8*Math.pow(aura[i],.8)*smooth(1.95,1.40,y)+.40*smooth(.50,0,y);
+      const tint=smooth(.35,.65,fbm(x*2+9,y*2,3,43)),color=mul(mix(SMOKE_COPPER,SMOKE_ROSE,tint),1/255);
+      d.set([TAU*4*n0,TAU*12*n1,q1,q2,TAU*2*r0,TAU*2*r1,430*density*envelope,...color,1.2*clamp((HALF*2-y)/(HALF*2))],i*11);
+    }
+    return d;
+  }
+  const smoke=newSmoke();
+  const dustRand=rng(18),homes=[...flowers.map(f=>f.center),bud.base],dust=[];
+  for(let i=0;i<140;i++){
+    const p=add(homes[Math.floor(dustRand.random()*homes.length)],[dustRand.normal(.22),dustRand.normal(.264),dustRand.normal(.066)]);
+    dust.push({p,rate:1+Math.floor(dustRand.random()*3),offset:dustRand.between(0,TAU),start:dustRand.between(3,3.7)});
+  }
+  const light=new Float32Array(N*3),soft=new Float32Array(N*3),color=new Float32Array(N*3),emit=new Float32Array(N*3);
+  const groupSmoke=new Float32Array(N),groupPetal=new Float32Array(N),groupGreen=new Float32Array(N),kind=new Uint8Array(N);
+  const halo=new Float32Array(N*3),haloPass=new Float32Array(N*3);
+  function smokeLight(seconds,phase){
+    const c=Math.cos(phase),s=Math.sin(phase);
+    for(let i=0,j=0,p=0;i<N;i++,j+=11,p+=3){
+      const a=smoke[j]+1.2*(smoke[j+2]*c+smoke[j+3]*s)-phase,b=smoke[j+1]+.8*(smoke[j+3]*c-smoke[j+2]*s)-2*phase;
+      const gateA=smooth(.25,.95,.5+.5*Math.cos(smoke[j+4]+phase)),gateB=smooth(.25,.95,.5+.5*Math.cos(smoke[j+5]-phase));
+      const wave=.5+.5*Math.cos(a),veil=(.5+.5*gateA)*smooth(.50,.95,wave),edge=(.3+.7*gateA)*Math.exp(-sq((wave-.55)/.07));
+      const wisp=(.2+.8*veil)*gateB*Math.pow(.5+.5*Math.cos(b),10);
+      let strength=smoke[j+6]*(.45*veil+.9*edge+.8*wisp+.03);
+      if(seconds<2.5)strength*=smooth(0,1,seconds-.3-smoke[j+10]);
+      const t=Math.min(.8*(edge+wisp),.6);
+      const r=(smoke[j+7]+(SMOKE_CREST[0]/255-smoke[j+7])*t)*strength;
+      const g=(smoke[j+8]+(SMOKE_CREST[1]/255-smoke[j+8])*t)*strength;
+      const b2=(smoke[j+9]+(SMOKE_CREST[2]/255-smoke[j+9])*t)*strength;
+      light[p]=r;light[p+1]=g;light[p+2]=b2;groupSmoke[i]=.3*r+.59*g+.11*b2;
+    }
+  }
+  function splat(x,y,r,g,b,group){
+    const i=offsetCell(x,y);if(i<0)return;
+    const p=i*3;light[p]+=r;light[p+1]+=g;light[p+2]+=b;group[i]+=.3*r+.59*g+.11*b;
+  }
+  function pointTransform(data,p,m,origin,bloom){
+    let x=data[p],y=data[p+1],z=data[p+2];
+    if(bloom!==undefined){x+=data[p+3]*bloom;y+=data[p+4]*bloom;z+=data[p+5]*bloom;}
+    return [m[0][0]*x+m[0][1]*y+m[0][2]*z+origin[0],m[1][0]*x+m[1][1]*y+m[1][2]*z+origin[1]];
+  }
+  function drawGreen(seconds,turn){
+    const origin=sub(pivot,matVec(turn,pivot)),d=green.data,m=turn;
+    for(let p=0;p<d.length;p+=9){
+      let f=1;if(seconds<INTRO){
+        const front=(seconds-d[p+7])/d[p+8]*1.15,u=d[p+6];f=smooth(u,u+.08,front)+2.8*Math.exp(-sq((front-u-.05)/.04));if(f<.0001)continue;
+      }
+      const x=d[p],y=d[p+1],z=d[p+2];
+      splat(m[0][0]*x+m[0][1]*y+m[0][2]*z+origin[0],m[1][0]*x+m[1][1]*y+m[1][2]*z+origin[1],d[p+3]*f,d[p+4]*f,d[p+5]*f,groupGreen);
+    }
+  }
+  function drawBud(seconds,phase,turn){
+    const fill=(seconds-1.3)/1.5*1.2;if(fill<=0)return;
+    const nod=rotation(bud.nodAxis,radians(2)*Math.sin(phase+bud.offset)),m=matMul(turn,nod);
+    const o=add(matVec(turn,sub(bud.base,pivot)),pivot),d=bud.points.data,g=1+.08*Math.sin(phase+bud.offset);
+    for(let p=0;p<d.length;p+=7){
+      const f=fill<1.5?g*(smooth(d[p+6],d[p+6]+.12,fill)+1.4*Math.exp(-sq((fill-d[p+6]-.06)/.06))):g;
+      if(f<.0001)continue;const x=d[p],y=d[p+1],z=d[p+2];
+      splat(m[0][0]*x+m[0][1]*y+m[0][2]*z+o[0],m[1][0]*x+m[1][1]*y+m[1][2]*z+o[1],d[p+3]*f,d[p+4]*f,d[p+5]*f,groupPetal);
+    }
+  }
+  function drawFlower(f,seconds,phase,turn){
+    const [t0,t1]=f.times,span=t1-t0,fill=(seconds-t0)/span*1.25,bloom=smooth(t0+.25*span,t1,seconds)*(1-.02*(1-Math.cos(phase+f.offset))),g=1+.08*Math.sin(phase+f.offset);
+    if(fill<=0)return {bloom,glow:0,stars:[]};
+    const nod=rotation(f.nodAxis,radians(2)*Math.sin(phase+2*f.offset));
+    const m=matMul(matMul(turn,nod),f.matrix),o=add(matVec(turn,sub(f.center,pivot)),pivot);
+    const d=f.points.data,c=Math.cos(phase),s=Math.sin(phase),base=g*(.30+.70*bloom*bloom);
+    for(let p=0;p<d.length;p+=12){
+      let q=.5+.5*(d[p+10]*c+d[p+11]*s),q2=q*q,q4=q2*q2;
+      let power=base*(1+1.3*q4*q4*q2);
+      if(fill<1.6){const u=d[p+9];power*=smooth(u,u+.15,fill)+1.4*Math.exp(-sq((fill-u-.08)/.07));if(power<.0001)continue;}
+      const x=d[p]+d[p+3]*bloom,y=d[p+1]+d[p+4]*bloom,z=d[p+2]+d[p+5]*bloom;
+      splat(m[0][0]*x+m[0][1]*y+m[0][2]*z+o[0],m[1][0]*x+m[1][1]*y+m[1][2]*z+o[1],d[p+6]*power,d[p+7]*power,d[p+8]*power,groupPetal);
+    }
+    return {bloom,glow:g*clamp(fill),m,o,stars:f.sparkles,points:d};
+  }
+  function star(x,y,twinkle){
+    if(twinkle<=.05)return;
+    const center=offsetCell(x,y);if(center<0)return;
+    const col=center%COLS,row=Math.floor(center/COLS);
+    const paint=(dx,dy,w)=>{
+      if(col+dx<0||col+dx>=COLS||row+dy<0||row+dy>=ROWS)return;
+      const i=center+dy*COLS+dx,p=i*3,a=w*twinkle,rr=255*a,gg=250*a;
+      if(.3*rr+.59*gg+.11*rr>.3*color[p]+.59*color[p+1]+.11*color[p+2]){
+        color[p]=Math.max(color[p],rr);color[p+1]=Math.max(color[p+1],gg);color[p+2]=Math.max(color[p+2],rr);kind[i]=3;
+      }
+    };
+    paint(0,0,1);for(let r=1;r<=2;r++){const w=.7**r;paint(r,0,w);paint(-r,0,w);paint(0,r,w);paint(0,-r,w);}
+  }
+  function scene(seconds){
+    const phase=TAU*(seconds-INTRO)/LOOP,turn=matMul(rotation([0,0,1],radians(1.2)*Math.sin(phase+.9)),rotation([0,1,0],radians(5)*Math.sin(phase)));
+    groupPetal.fill(0);groupGreen.fill(0);smokeLight(seconds,phase);drawGreen(seconds,turn);drawBud(seconds,phase,turn);
+    const states=flowers.map(f=>drawFlower(f,seconds,phase,turn));
+    blur(light,blurTemp,1,true);blur(blurTemp,soft,1,false);
+    for(let i=0,p=0;i<N;i++,p+=3){
+      const r=.4*light[p]+.6*soft[p],g=.4*light[p+1]+.6*soft[p+1],b=.4*light[p+2]+.6*soft[p+2];
+      const l=.3*r+.59*g+.11*b,shown=255*(1-Math.exp(-l/255)),factor=shown/Math.max(l,.001),white=.85*smooth(520,1800,l);
+      color[p]=clamp(r*factor*(1-white)+shown*white,0,255);color[p+1]=clamp(g*factor*(1-white)+shown*white,0,255);color[p+2]=clamp(b*factor*(1-white)+shown*white,0,255);
+      const a=groupSmoke[i],b2=groupPetal[i],c=groupGreen[i];kind[i]=b2>a&&b2>=c?1:c>a&&c>b2?2:0;
+    }
+    if(seconds>3){
+      for(const f of states)for(const s of f.stars){
+        const t=smooth(.6,1,.5+.5*Math.sin(s.rate*phase+s.offset))*smooth(s.start,s.start+.3,seconds);
+        if(t>.05){const p=pointTransform(f.points,s.index,f.m,f.o,f.bloom);star(p[0],p[1],t);}
+      }
+      for(const s of dust){
+        const t=smooth(.55,1,.5+.5*Math.sin(s.rate*phase+s.offset))*smooth(s.start,s.start+.3,seconds);
+        if(t>.05)star(s.p[0]+.012*Math.sin(phase+s.offset),s.p[1]+.012*Math.cos(phase+2*s.offset),t);
+      }
+    }
+    const gain=[.22,.65,.50,2.2],neon=[224,112,210];
+    for(let i=0,p=0;i<N;i++,p+=3){
+      const l=(.3*color[p]+.59*color[p+1]+.11*color[p+2])/255,k=gain[kind[i]];
+      for(let c=0;c<3;c++)emit[p+c]=k*(.55*color[p+c]+.45*neon[c]*l);
+    }
+    halo.fill(0);
+    for(const [r,g] of [[2,.4],[7,.36],[22,.24]]){
+      glow(emit,haloPass,r);for(let i=0;i<halo.length;i++)halo[i]+=g*haloPass[i];
+    }
+    return {bloom:states.reduce((a,f)=>a+f.bloom,0)/2,glow:Math.min(1,states.reduce((a,f)=>a+f.glow,0)/2)};
+  }
+  // The glyph texture is generated once. Each ASCII cell is tinted with its
+  // own computed light, then composited with the soft halo using RGB max.
+  const glyphCanvas=document.createElement('canvas');glyphCanvas.width=CW;glyphCanvas.height=CH;
+  const gc=glyphCanvas.getContext('2d',{willReadFrequently:true}),atlas={};
+  for(const ch of new Set(RAMPS.join('')+' ')){
+    gc.clearRect(0,0,CW,CH);gc.fillStyle='#fff';gc.font='bold 8px monospace';gc.textAlign='center';gc.textBaseline='middle';
+    gc.fillText(ch,CW/2,CH/2+.1);
+    const a=gc.getImageData(0,0,CW,CH).data,mask=new Float32Array(CW*CH);
+    for(let i=0;i<mask.length;i++)mask[i]=ch===' '?0:.45+.55*a[i*4+3]/255;
+    atlas[ch]=mask;
+  }
+  const gridCanvas=document.createElement('canvas');gridCanvas.width=COLS;gridCanvas.height=ROWS;
+  const gridCtx=gridCanvas.getContext('2d'),gridImage=gridCtx.createImageData(COLS,ROWS);
+  const maskCanvas=document.createElement('canvas');maskCanvas.width=COLS*CW;maskCanvas.height=ROWS*CH;
+  const maskCtx=maskCanvas.getContext('2d'),maskImage=maskCtx.createImageData(maskCanvas.width,maskCanvas.height);
+  const pixels=new Uint32Array(maskImage.data.buffer);
+  // Canvas ImageData is RGBA on supported browsers.
+  const littleEndian=new Uint8Array(new Uint32Array([1]).buffer)[0]===1;
+  const pack=littleEndian?(r,g,b)=>(255<<24)|(b<<16)|(g<<8)|r:(r,g,b)=>(r<<24)|(g<<16)|(b<<8)|255;
+  function paint(seconds){
+    const stats=scene(seconds);let letters=0;
+    for(let i=0,p=0;i<N;i++,p+=3){
+      const h=i*4;gridImage.data[h]=BG[0]+halo[p];gridImage.data[h+1]=BG[1]+halo[p+1];gridImage.data[h+2]=BG[2]+halo[p+2];gridImage.data[h+3]=255;
+      const r=Math.min(255,color[p]*1.1),g=Math.min(255,color[p+1]*1.1),b=Math.min(255,color[p+2]*1.1);
+      const l=.3*r+.59*g+.11*b,ramp=RAMPS[kind[i]],ch=l<7?' ':ramp[Math.floor(Math.min(.999,l/255)*ramp.length)],a=atlas[ch];
+      if(ch!==' ')letters++;
+      const x=(i%COLS)*CW,y=Math.floor(i/COLS)*CH;
+      for(let j=0;j<CH;j++){
+        const off=(y+j)*maskCanvas.width+x,ap=j*CW;
+        for(let k=0;k<CW;k++){
+          const v=a[ap+k];pixels[off+k]=pack(r*v|0,g*v|0,b*v|0);
+        }
+      }
+    }
+    gridCtx.putImageData(gridImage,0,0);maskCtx.putImageData(maskImage,0,0);
+    ctx.globalCompositeOperation='source-over';ctx.fillStyle='rgb(4,2,3)';ctx.fillRect(0,0,W,H);
+    ctx.imageSmoothingEnabled=true;ctx.drawImage(gridCanvas,0,0,COLS*CW,ROWS*CH);
+    ctx.globalCompositeOperation='lighten';ctx.drawImage(maskCanvas,0,0);ctx.globalCompositeOperation='source-over';
+    const scale=W/1080,margin=Math.round(56*scale),font=Math.max(11,Math.round(25*scale)),line=Math.round(font*1.5),top=H-margin-line*3;
+    ctx.font=font+'px monospace';ctx.textBaseline='top';ctx.textAlign='left';
+    const lines=['glowing roses','bloom '+String(Math.round(stats.bloom*100)).padStart(3)+'%   glow '+String(Math.round(stats.glow*100)).padStart(3)+'%','letters '+letters.toLocaleString('en-US')];
+    lines.forEach((s,i)=>{ctx.fillStyle='rgb(4,2,3)';ctx.fillText(s,margin+1,top+i*line+1);ctx.fillStyle=i?'#828282':'#bebebe';ctx.fillText(s,margin,top+i*line);});
+  }
+  let paused=false,seconds=0,last=performance.now(),lastDraw=-Infinity;
+  function loop(now){
+    const dt=Math.min(.1,(now-last)/1000);last=now;
+    if(!paused){seconds+=dt;if(seconds>=INTRO+LOOP)seconds=INTRO+(seconds-INTRO)%LOOP;}
+    if(!paused&&now-lastDraw>=1000/FPS-2){paint(seconds);lastDraw=now;}
+    requestAnimationFrame(loop);
+  }
+  function toggle(){paused=!paused;}
+  function restart(){seconds=0;paused=false;last=performance.now();lastDraw=-Infinity;paint(0);}
+  canvas.addEventListener('click',toggle);
+  document.addEventListener('keydown',e=>{
+    if(e.code==='Space'){e.preventDefault();toggle();}
+    else if(e.key.toLowerCase()==='r'){restart();}
+  });
+  document.addEventListener('visibilitychange',()=>{last=performance.now();});
+  paint(0);requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
